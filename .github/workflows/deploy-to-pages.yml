@@ -1,0 +1,30 @@
+name: deploy jbunds/coverage coverage report to Pages
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+    paths:
+      - '**/*.go'
+      - '**/go.mod'
+      - '**/go.sum'
+
+concurrency:
+  group:              ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  pages:
+    permissions:
+      contents: read
+      pages:    write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
+    with:
+      cover-pkg:       . ./fractal/... ./progress/...
+      test-pkgs:       . ./fractal/... ./progress/...
+      workspace-repos: jbunds/fractal jbunds/progress

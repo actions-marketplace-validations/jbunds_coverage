@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"html"
 	"io"
 	"io/fs"
+	"math"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -14,271 +17,283 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// treeBuilder manages the global configuration, coverage data, and
-// and atomic counters used to create the directory tree HTML.
+// treeBuilder renders the source tree HTML fragment.
 type treeBuilder struct {
-	fsys     writeFS
-	modName  string
-	outRoot  string
-	cov      map[string]coverage
-	counter  atomic.Int64
-	maxWidth atomic.Int64
+	modPaths []string       // module paths; https://go.dev/ref/mod#glos-module-path
+	outRoot  rootHandle     // output root for the generated HTML files, per -outdir
+	covState *coverageState // accumulated coverage data
+	counter  atomic.Uint64  // ID for each subdirectory node (<input type="checkbox"> and its <label>)
 }
 
-// scanState captures the ephemeral, per-iteration state required for 
-// recursive directory traversal and incremental progress tracking.
+// scanState holds per-iteration state during recursive
+// directory traversal and incremental progress tracking.
 type scanState struct {
-	parentPath string             // logical Go package prefix for the current branch
-	entry      fs.DirEntry        // specific file or directory currently being processed
-	indent     int                // current indentation level of nested UL elements
-	prog       *progress.Progress // progress tracker
+	parentPath string             // package prefix for the current branch
+	modPath    string             // module currently being walked
+	entry      fs.DirEntry        // directory entry currently being processed
+	indent     int                // <ul> nesting depth (2 spaces per level)
+	prog       *progress.Progress // incremental progress tracker
 	budget     float64            // progress budget allocated for this branch
 }
 
-// entryResult stores the results of processing directory entries
-// containing *.go.html files generated from coverge profiles.
+// entryResult stores the results of processing a directory
+// entry containing the generated *.go.html files.
 type entryResult struct {
-	html    string
-	covered int64
-	total   int64
+	pkgPath     string // package path (https://go.dev/ref/mod#glos-package-path)
+	srcBasename string // subdirectory or file basename of a directory entry in the source tree
+	html        string // HTML fragment for the entry
+	covered     uint64 // weighted covered statement count
+	total       uint64 // total statement count
 }
 
-// htmlBuilder stores the state used to render the navigable directory tree (tree.html).
+// htmlBuilder renders source tree HTML fragments.
 type htmlBuilder struct {
-	indent int
-	itemID string
-	subDir string
+	indent int    // <ul> nesting depth (2 spaces per level)
+	subDir string // subdirectory name
+	itemID string // subdirectory node ID ("tree-item-%d")
 }
 
-// writeTreeHTML writes the tree HTML (tree.html) file.
-func (tb *treeBuilder) writeTreeHTML(ctx context.Context, progressOutput io.Writer, treeHTML string) (int, error) {
-	if err := ctx.Err(); err != nil { return 0, err }
-
-	html, err := tb.genHTML(ctx, progressOutput)
-	if err != nil { return 0, err }
-
-	treeFile, err := tb.fsys.Create(ctx, filepath.Join(tb.outRoot, treeHTML))
-	if                                           err != nil { return 0, err }
-	if    err := preamble      (ctx,  treeFile); err != nil { return 0, err }
-	if _, err := io.WriteString(treeFile, html); err != nil { return 0, err }
-	if    err := postamble     (ctx,  treeFile); err != nil { return 0, err }
-
-	return int(tb.maxWidth.Add(10)), treeFile.Close() // +10 == len("100.0%") + 2ch (gap) to cohere with "margin-right: 10ch;" in tree.css
-}
-
-// genHTML recursively traverses the output directory to generate the nested <ul> and <li> HTML string representing the file coverage tree.
-func (tb *treeBuilder) genHTML(ctx context.Context, progressOutput io.Writer) (string, error) {
+// buildTree traverses the module-qualified output directory and returns
+// the complete <ul> HTML fragment representing the source tree, with
+// per-file and aggregate per-subdirectory coverage percentages.
+func (tb *treeBuilder) buildTree(ctx context.Context, progressWriter io.Writer) (string, error) {
 	if err := ctx.Err(); err != nil { return "", err }
 
-	pkgRelRoot, _, _ := strings.Cut(tb.modName, "/")          // module's top-level namspace
-	scanRoot         := filepath.Join(tb.outRoot, pkgRelRoot) // physical directory entry point for recursive scan
-
-	entries, err := tb.fsys.ReadDir(ctx, scanRoot)
-	if err != nil { return "", err }
-
-	prog := progress.New(ctx, 0, progressOutput)
+	prog := progress.New(ctx, 0, progressWriter)
 	defer prog.Close()
 
-	results         := make([]string, len(entries))
-	initialBudget   := prog.InitialBudget()
-	budgetPerEntry  := initialBudget / float64(len(entries))
-	remainingBudget := initialBudget
+	rootNode := &trieNode{children: make(map[string]*trieNode)}
+
+	for _, modPath := range tb.modPaths {
+		entries, err := tb.outRoot.ReadDir(modPath)
+		if err != nil { return "", err }
+
+		results, err := tb.scanEntries(ctx, prog, modPath, entries)
+		if err != nil { return "", err }
+
+		var modCovered, modTotal uint64
+		var sb strings.Builder
+
+		for _, res := range results {
+			sb.WriteString(res.html)
+			modCovered += res.covered
+			modTotal   += res.total
+		}
+
+		rootNode.insert(modPath, sb.String(), modCovered, modTotal)
+	}
+
+	return rootNode.renderHTML(&tb.counter), nil
+}
+
+// scanEntries processes each entry in a directory, collecting the resulting
+// tree nodes and aggregating their statement and coverage counts.
+func (tb *treeBuilder) scanEntries(ctx context.Context, prog *progress.Progress, modPath string, entries []fs.DirEntry) ([]*entryResult, error ) {
+	if err := ctx.Err(); err != nil { return nil, err }
+
+	results    := make([]*entryResult, len(entries))
+	budgets    := splitBudget(prog.InitialBudget(), len(entries))
+	baseIndent := 2 * strings.Count(modPath, "/") + 3 // initial nesting depth: root <ul>, current subdir <li>, and inner <ul> wrapping source file <li> elements
 
 	group, gCtx := errgroup.WithContext(ctx)
-	group.SetLimit(runtime.NumCPU()) // saturate available CPU threads for maximum throughput while bounding memory used by concurrent HTML buffers
+	group.SetLimit(runtime.NumCPU())
 
 	for i, entry := range entries {
 		if err := gCtx.Err(); err != nil { break }
-		currentBudget := budgetPerEntry
-		if i == len(entries) - 1 {
-			currentBudget = remainingBudget
-		}
-		remainingBudget -= currentBudget
 		group.Go(func() error {
-			st := scanState{
-				parentPath: pkgRelRoot,
+			st := &scanState{
+				parentPath: modPath,
+				modPath:    modPath,
 				entry:      entry,
-				indent:     1,
+				indent:     baseIndent,
 				prog:       prog,
-				budget:     currentBudget,
+				budget:     budgets[i],
 			}
 			res, err := tb.processEntry(gCtx, st)
 			if err != nil { return err }
-			results[i] = res.html
+
+			results[i] = res
 			return nil
 		})
 	}
 
-	if err := group.Wait(); err != nil { return "", err }
-
-	var sb strings.Builder
-	sb.WriteString("<ul class=\"tree\">\n")
-	for _, html := range results {
-		sb.WriteString(html)
+	if err := group.Wait(); err != nil {
+		return nil, err
 	}
-	sb.WriteString("</ul>\n")
 
-	return sb.String(), nil
+	return results, nil
 }
 
-// processEntry recursively builds ordered HTML tree nodes and aggregates coverage metrics for individual files and directories.
-func (tb *treeBuilder) processEntry(ctx context.Context, st scanState) (entryResult, error) {
-	if err := ctx.Err(); err != nil { return entryResult{}, err }
+// processEntry recursively builds ordered HTML tree nodes and aggregates
+// coverage metrics for individual files and subdirectories.
+func (tb *treeBuilder) processEntry(ctx context.Context, st *scanState) (*entryResult, error) {
+	if err := ctx.Err(); err != nil { return nil, err }
 
 	isDir        := st.entry.IsDir()
 	isTargetFile := !isDir && strings.HasSuffix(st.entry.Name(), ".go.html")
 
 	if !isDir && !isTargetFile {
-		st.prog.Report(st.budget, "") // ensure progress ultimately adds up to 100% by consuming budget even if a file is not processed
-		return entryResult{}, nil
+		st.prog.Report(st.budget, st.entry.Name())
+		return &entryResult{}, nil
 	}
 
-	srcBasename := strings.TrimSuffix(st.entry.Name(), ".html")  // basename of the subdirectory or source file
-	pkgPath     := filepath.Join(st.parentPath, srcBasename)     // package-normalized path used as the key for coverage map lookup
-	relHTMLPath := filepath.Join(st.parentPath, st.entry.Name()) // physical path relative to tb.outRoot
-
-	width := int64(st.indent + len(srcBasename))
-	if isDir { width += 2 } // account for the folder icon emoji
-	for {
-		current := tb.maxWidth.Load()
-		if width <= current                           { break }
-		if tb.maxWidth.CompareAndSwap(current, width) { break }
-	}
+	srcBasename := strings.TrimSuffix(st.entry.Name(), ".html")
+	pkgPath     := path.Join(st.parentPath, srcBasename)
 
 	if isDir {
-		itemID             := "tree-item-" + strconv.FormatInt(tb.counter.Add(1), 10)
-		fullPath           := filepath.Join(tb.outRoot, relHTMLPath)
-		subDirEntries, err := tb.fsys.ReadDir(ctx, fullPath)
-		if err != nil { return entryResult{}, err }
+		for _, otherMod := range tb.modPaths {
+			if otherMod != st.modPath && pkgPath == otherMod {
+				st.prog.Report(st.budget, st.entry.Name())
+				return &entryResult{}, nil
+			}
+		}
+		return tb.processDir(ctx, st, pkgPath, srcBasename)
+	}
+	return tb.processFile(st, pkgPath, srcBasename)
+}
 
-		var subDirSB strings.Builder
-		var dirCovered, dirStatements int64
+// processDir renders a <li> tree-node for a directory, with nested <li> nodes for
+// its subdirectories and source files, including aggregated coverage percentage.
+func (tb *treeBuilder) processDir(ctx context.Context, st *scanState, pkgPath, srcBasename string) (*entryResult, error) {
+	if err := ctx.Err(); err != nil { return nil, err }
 
-		if len(subDirEntries) > 0 { // split this subdir's budget up among its children
-			childBudget     := st.budget / float64(len(subDirEntries))
-			remainingBudget := st.budget
+	subDirEntries, err := tb.outRoot.ReadDir(filepath.Join(st.parentPath, st.entry.Name()))
+	if err != nil {
+		return nil, err
+	}
 
-			for i, subDirEntry := range subDirEntries {
-				subDirBudget := childBudget
-				if i == len(subDirEntries) - 1 {
-					subDirBudget = remainingBudget // the last child takes on the remainder
-				}
-				remainingBudget -= subDirBudget
+	var subDirSB strings.Builder
+	var dirCovered, dirStatements atomic.Uint64
 
-				childState := scanState{
+	if len(subDirEntries) > 0 {
+		budgets      := splitBudget(st.budget, len(subDirEntries))
+		childResults := make([]*entryResult, len(subDirEntries))
+
+		group, gCtx := errgroup.WithContext(ctx)
+		group.SetLimit(runtime.NumCPU())
+
+		for i, subDirEntry := range subDirEntries {
+			group.Go(func() error {
+				childState := &scanState{
 					parentPath: pkgPath,
+					modPath:    st.modPath,
 					entry:      subDirEntry,
 					indent:     st.indent + 2,
 					prog:       st.prog,
-					budget:     subDirBudget,
+					budget:     budgets[i],
 				}
+				res, err := tb.processEntry(gCtx, childState)
+				if err != nil { return err }
 
-				res, err := tb.processEntry(ctx, childState)
-				if err != nil { return entryResult{}, err }
-
-				subDirSB.WriteString(res.html)
-				dirCovered    += res.covered
-				dirStatements += res.total
-			}
-		} else {
-			st.prog.Report(st.budget, pkgPath) // inform the progress tracker that pkgPath has been processed
+				childResults[i] = res
+				return nil
+			})
 		}
 
-		hb := &htmlBuilder{
-			indent: st.indent,
-			itemID: itemID,
-			subDir: srcBasename,
+		if err := group.Wait(); err != nil {
+			return nil, err
 		}
 
-		html, err := hb.buildHTML(ctx, subDirSB.String(), dirCovered, dirStatements)
-		if err != nil { return entryResult{}, err }
-
-		return entryResult{
-			html:    html,
-			covered: dirCovered,
-			total:   dirStatements}, nil
+		for _, res := range childResults {
+			dirCovered.Add(res.covered)
+			dirStatements.Add(res.total)
+			subDirSB.WriteString(res.html)
+		}
 	}
 
-	st.prog.Report(st.budget, pkgPath) // inform the progress tracker that pkgPath has been processed
-
-	cov     := tb.cov[pkgPath]
-	percent := 0.0
-	if cov.total > 0 {
-		percent = float64(cov.covered) / float64(cov.total) * 100
+	res := &entryResult{
+		pkgPath:     pkgPath,
+		srcBasename: srcBasename,
+		html:        subDirSB.String(),
+		covered:     dirCovered.Load(),
+		total:       dirStatements.Load(),
 	}
 
-	pct     := strconv.FormatFloat(percent, 'f', 1, 64)
-	srcSpan := "<span class=\"src\"><a href=\"" + relHTMLPath + "\">" + srcBasename + "</a></span>"
-	covSpan := "<span class=\"cov\">" + pct + "%</span>"
+	itemID := "tree-item-" + strconv.FormatUint(tb.counter.Add(1), 10)
+	hb     := &htmlBuilder{indent: st.indent, itemID: itemID, subDir: srcBasename}
+	hb.renderSubDirHTML(res)
 
-	return entryResult{
-		html:    strings.Repeat("  ", st.indent) + "<li><div class=\"tree-node\">" + srcSpan + " " + covSpan + "</div></li>\n",
-		covered: cov.covered,
-		total:   cov.total}, nil
+	return res, nil
 }
 
-// buildHTML builds an HTML string used to render a subdirectory in the tree.
-func (hb *htmlBuilder) buildHTML(ctx context.Context, subDirHTML string, dirCovered, dirStatements int64) (string, error) {
-	if err := ctx.Err(); err != nil { return "", err }
+// processFile renders a single <li> tree-node for a Go source file, including its coverage percentage.
+func (tb *treeBuilder) processFile(st *scanState, pkgPath, srcBasename string) (*entryResult, error) {
+	cov     := tb.covState.cov[pkgPath]
+	percent := formatCov(cov.covered, cov.total)
 
-	percent := 0.0
-	if dirStatements > 0 {
-		percent = float64(dirCovered) / float64(dirStatements) * 100
+	var sb strings.Builder
+
+	sb.Grow(st.indent * 2 + 128) // rough pre-allocation to avoid reallocations; should cover most cases
+	sb.WriteString(strings.Repeat("  ", st.indent))
+	sb.WriteString(`<li><div class="tree-node"><span class="src"><a href="`)
+	sb.WriteString(html.EscapeString(path.Join(st.parentPath, st.entry.Name())))
+	sb.WriteString(`">`)
+	sb.WriteString(html.EscapeString(srcBasename))
+	sb.WriteString(`</a></span> <span class="cov">`)
+	sb.WriteString(percent)
+	sb.WriteString("</span></div></li>\n")
+
+	st.prog.Report(st.budget, pkgPath)
+
+	return &entryResult{
+		pkgPath:     pkgPath,
+		srcBasename: srcBasename,
+		html:        sb.String(),
+		covered:     cov.covered,
+		total:       cov.total,
+	}, nil
+}
+
+// renderSubDirHTML wraps pre-rendered child nodes in a <li> subdirectory
+// tree-node, with its name and aggregated coverage percentage.
+func (hb *htmlBuilder) renderSubDirHTML(res *entryResult) {
+	indent  := strings.Repeat("  ", hb.indent)
+	itemID  := html.EscapeString(hb.itemID)
+	subDir  := html.EscapeString(hb.subDir)
+	percent := formatCov(res.covered, res.total)
+
+	var sb strings.Builder
+
+	sb.WriteString(indent)
+	sb.WriteString("<li>\n")
+	sb.WriteString(indent)
+	sb.WriteString(`  <input type="checkbox" id="`)
+	sb.WriteString(itemID)
+	sb.WriteString("\"/>\n")
+	sb.WriteString(indent)
+	sb.WriteString("  <div class=\"tree-node\">\n")
+	sb.WriteString(indent)
+	sb.WriteString(`    <label for="`)
+	sb.WriteString(itemID)
+	sb.WriteString(`"><span class="icon"></span>`)
+	sb.WriteString(subDir)
+	sb.WriteString("</label>\n")
+	sb.WriteString(indent)
+	sb.WriteString(`    <span class="cov">`)
+	sb.WriteString(percent)
+	sb.WriteString("</span>\n")
+	sb.WriteString(indent)
+	sb.WriteString("  </div>\n")
+	sb.WriteString(indent)
+	sb.WriteString("  <ul>\n")
+	sb.WriteString(res.html)
+	sb.WriteString(indent)
+	sb.WriteString("  </ul>\n")
+	sb.WriteString(indent)
+	sb.WriteString("</li>\n")
+
+	res.html = sb.String()
+}
+
+// splitBudget divides a progress budget into n child allocations,
+// with the last child absorbing any remainder.
+func splitBudget(total float64, n int) []float64 {
+	if n <= 0 { return []float64{} } // defensive; callers are expected to pass n ≥ 1
+	budgets := make([]float64, n)
+	per     := total / float64(n)
+	for i := range budgets {
+		budgets[i] = per
 	}
-
-	indent := strings.Repeat("  ", hb.indent)
-	id     := hb.itemID
-	pct    := strconv.FormatFloat(percent, 'f', 1, 64)
-
-	return indent     + "<li>\n"                                                    +
-	       indent     + "  <input type=\"checkbox\" id=\"" + id + "\"/>\n"          +
-	       indent     + "  <div class=\"tree-node\">\n"                             +
-	       indent     + "    <label for=\"" + id + "\">" + hb.subDir + "</label>\n" +
-	       indent     + "    <span class=\"cov\">" + pct + "%</span>\n"             +
-	       indent     + "  </div>\n"                                                +
-	       indent     + "  <ul>\n"                                                  +
-	       subDirHTML                                                               +
-	       indent     + "  </ul>\n"                                                 +
-	       indent     + "</li>\n", nil
-}
-
-// preamble writes the preliminary portion of the tree HTML document.
-func preamble(ctx context.Context, w io.Writer) error {
-	if err := ctx.Err(); err != nil { return err }
-	const content = `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<link rel="stylesheet" href="style.css" type="text/css">
-<link rel="stylesheet" href="tree.css"  type="text/css">
-<title>Go source tree</title>
-<base target="code"/>
-</head>
-<body id="tree-body">
-`
-	_, err := io.WriteString(w, content)
-	return err
-}
-
-// postamble writes the final portion of the tree HTML document.
-func postamble(ctx context.Context, w io.Writer) error {
-	if err := ctx.Err(); err != nil { return err }
-	const content = `</body>
-<script>
-try {
-  const parentTheme = window.parent.document.documentElement.getAttribute('theme');
-  if (parentTheme) document.documentElement.setAttribute('theme', parentTheme);
-} catch (e) {
-  console.warn('direct parent access blocked by browser; waiting for postMessage');
-}
-
-window.addEventListener('message', (event) => {
-  if (!event.data) return;
-  if (event.data.type === 'SET_THEME') document.documentElement.setAttribute('theme', event.data.theme);
-  if (event.data.type === 'EXPAND_OR_COLLAPSE') document.querySelectorAll('.tree input[type="checkbox"]').forEach(cb => cb.checked = event.data.expanded);
-});
-</script>
-</html>`
-	_, err := io.WriteString(w, content)
-	return err
+	budgets[n - 1] = math.FMA(per, -float64(n - 1), total) // last child absorbs any remainder
+	return budgets
 }

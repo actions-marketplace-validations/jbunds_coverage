@@ -1,40 +1,93 @@
 ```
 .
+├── LICENSE
+├── README.md
 ├── action.yml
+├── assets
+│   ├── css
+│   │   ├── modules.css
+│   │   ├── style.css
+│   │   ├── syntax.css
+│   │   └── tree.css
+│   ├── html
+│   │   ├── code.html
+│   │   └── index.html
+│   ├── img
+│   │   ├── favicon.ico
+│   │   └── go-blue-gradient.svg
+│   └── js
+│       ├── _child.test.js
+│       ├── _events.test.js
+│       ├── child.js
+│       └── events.js
+├── assets.go
+├── assets_test.go
 ├── biome.json
-├── css
-│   ├── style.css
-│   └── tree.css
-├── demo
-│   ├── bunch.sh
-│   ├── demo.sh
-│   ├── helpers.js
-│   └── render.js
+├── bun.lock
+├── bunfig.toml
 ├── doc
 │   ├── code_stats.md
-│   └── structure.md
-├── expand.png
-├── flags_test.go
+│   ├── deepwiki.svg
+│   ├── expand.svg
+│   ├── funcs.svg
+│   ├── lines.svg
+│   ├── structure.md
+│   ├── theme.svg
+│   └── tree.svg
 ├── flags.go
+├── flags_test.go
 ├── go.mod
 ├── go.sum
-├── html
-│   └── index.html
-├── img
-│   ├── favicon.ico
-│   └── go-blue-gradient.svg
-├── LICENSE
-├── main_test.go
+├── happydom.ts
+├── integration_test.go
+├── integration_test.sh
+├── interfaces.go
 ├── main.go
+├── main_test.go
+├── mocks_test.go
 ├── package.json
-├── README.md
+├── pages.go
+├── pages_test.go
+├── scan.go
 ├── screenshots
 │   ├── dark_theme.jpg
+│   ├── demo.mp4
 │   └── light_theme.jpg
-├── theme.png
-├── tree_test.go
+├── sort.go
+├── sort_test.go
+├── syntax.go
+├── testdata
+│   ├── cov.out
+│   ├── assets.go.html
+│   ├── flags.go.html
+│   ├── interfaces.go.html
+│   ├── main.go.html
+│   ├── pages.go.html
+│   ├── scan.go.html
+│   ├── sort.go.html
+│   ├── syntax.go.html
+│   ├── tree.go.html
+│   ├── trie.go.html
+│   └── ui.go.html
+├── tools
+│   ├── demo
+│   │   ├── bunch.sh
+│   │   ├── demo.sh
+│   │   ├── helpers.ts
+│   │   └── render.ts
+│   ├── loctrace
+│   │   ├── go.mod
+│   │   └── loctrace.go
+│   ├── newrel.sh
+│   ├── tests.sh
+│   └── untree.sh
 ├── tree.go
-└── validate.js
+├── tree_test.go
+├── tree_sitter_oracle_test.go
+├── trie.go
+├── tsconfig.json
+├── ui.go
+└── ui_test.go
 
-7 directories, 29 files
+12 directories, 77 files
 ```
