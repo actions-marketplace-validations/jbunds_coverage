@@ -25,5 +25,5 @@ jobs:
     runs-on:         ubuntu-latest
     timeout-minutes: 2
     steps:
-      - uses: actions/checkout@v7
-      - uses: jdx/arbitre@v3.1.0
+      - uses: actions/checkout@v7.0.1
+      - uses: jdx/arbitre@v3.2.0

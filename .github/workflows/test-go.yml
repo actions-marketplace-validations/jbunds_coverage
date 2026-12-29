@@ -40,7 +40,7 @@ jobs:
     env:
       COVERAGE_SUMMARY_FILE: coverage-summary.md
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod

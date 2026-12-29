@@ -27,14 +27,14 @@ jobs:
     runs-on:         ubuntu-latest
     timeout-minutes: 2
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - uses: biomejs/setup-biome@v2
       - run:  biome ci --error-on-warnings
   typecheck:
     runs-on:         ubuntu-latest
     timeout-minutes: 2
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - uses: oven-sh/setup-bun@v2
       - run:  bun ci
       - run:  bun check --no-script
